@@ -836,6 +836,9 @@ function _isInit() {
     resetResults(); setFetchLoading(true); setFooter('');
     setPreferredResolutionCookies();
     $('scan-progress').classList.remove('hidden'); setScan(`Looking up @${username}…`, 0);
+    if (authStatus.ready && authStatus.hasGqlTokens === false) {
+      setFooter('Tip: open the profile on Instagram and scroll once so request tokens are captured, then Fetch again.', 'warn');
+    }
     try {
       let userInfo = null;
       let userId = null;

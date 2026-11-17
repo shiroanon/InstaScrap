@@ -19,10 +19,18 @@
       GraphQL -> REST feed fallback verbatim.
    ═══════════════════════════════════════════════════════════════════════════ */
 
-const IG_WEB_ORIGIN  = 'https://www.instagram.com';
-const IG_API_ORIGIN  = 'https://i.instagram.com';
-const IG_GRAPHQL_URL = 'https://i.instagram.com/graphql/query';
-const GQL_FIELD      = 'xdt_api__v1__feed__user_timeline_graphql_connection';
+const IG_WEB_ORIGIN      = 'https://www.instagram.com';
+const IG_API_ORIGIN      = 'https://i.instagram.com';
+const IG_GRAPHQL_URL     = 'https://i.instagram.com/graphql/query';
+// Secondary GraphQL endpoint. The page's own GraphQL POSTs carry lsd /
+// fb_dtsg / jazoest; replaying that full authenticated context against the web
+// endpoint is one of the strategies the working extension relies on. It is
+// tried first when tokens were captured, with the plain i.instagram.com
+// request kept as a fallback.
+const IG_WEB_GRAPHQL_URL = 'https://www.instagram.com/graphql/query';
+const GQL_FIELD          = 'xdt_api__v1__feed__user_timeline_graphql_connection';
+// Captured tokens are short-lived. Re-capture on the next profile scroll.
+const GQL_TOKEN_TTL_MS = 30 * 60 * 1000;
 
 // doc_ids rotate without notice. These are the current known-good pair; the
 // per-tab capture below overrides them with whatever the web app really sends.
@@ -65,6 +73,8 @@ function writeAuth(tabId, patch) {
         at: patch.at || cur.at || Date.now(),
         headers: { ...(cur.headers || {}), ...(patch.headers || {}) },
         queries: { ...(cur.queries || {}), ...(patch.queries || {}) },
+        gqlTokens: { ...(cur.gqlTokens || {}), ...(patch.gqlTokens || {}) },
+        gqlVariables: { ...(cur.gqlVariables || {}), ...(patch.gqlVariables || {}) },
       },
     });
   }).catch(() => {});
@@ -109,15 +119,38 @@ function installCapture() {
     if (Object.keys(h).length) writeAuth(details.tabId, { headers: h });
   }, { urls: ['*://*.instagram.com/*'] }, ['requestHeaders', 'extraHeaders']);
 
-  // Live doc_ids for the two profile-media queries we actually issue.
+  // Live GraphQL context from the page's own POSTs: doc_ids per query name,
+  // plus the lsd / fb_dtsg / jazoest tokens the web app attaches to its
+  // requests. Tokens are account-wide (not query-specific), so capture them
+  // from ANY Instagram GraphQL POST that carries them.
   chrome.webRequest.onBeforeRequest.addListener(details => {
     if (details.tabId < 0 || !isIgUrl(details.initiator)) return;
-    const params  = readFormBody(details.requestBody);
-    const friendly = params.get('fb_api_req_friendly_name');
-    const docId    = params.get('doc_id');
-    if (!GQL_NAMES.includes(friendly)) return;
-    if (!docId || !/^\d{5,30}$/.test(docId)) return;
-    writeAuth(details.tabId, { queries: { [friendly]: docId } });
+    const params   = readFormBody(details.requestBody);
+    const friendly = (params.get('fb_api_req_friendly_name') || '').trim();
+    const docId    = (params.get('doc_id') || '').trim();
+    const lsd      = (params.get('lsd') || '').trim();
+    const fbDtsg   = (params.get('fb_dtsg') || '').trim();
+    const jazoest  = (params.get('jazoest') || '').trim();
+    const varsRaw  = params.get('variables');
+
+    const patch = {};
+    if (friendly && /^\d{5,30}$/.test(docId)) {
+      patch.queries = { [friendly]: docId };
+      if (GQL_NAMES.includes(friendly)) log({ capturedDocId: friendly, docId });
+    }
+    // Keep the page's exact variables shape — if Instagram adds/renames a
+    // required field, replaying it is safer than our hard-coded template.
+    if (friendly && varsRaw) {
+      try {
+        const v = JSON.parse(varsRaw);
+        if (v && typeof v === 'object' && !Array.isArray(v)) patch.gqlVariables = { [friendly]: varsRaw };
+      } catch {}
+    }
+    if (lsd && fbDtsg && jazoest) {
+      patch.gqlTokens = { lsd, fbDtsg, jazoest, at: Date.now() };
+      log({ capturedGraphqlTokens: true, tabId: details.tabId });
+    }
+    if (Object.keys(patch).length) writeAuth(details.tabId, patch);
   }, {
     urls: ['*://*.instagram.com/graphql/query*', '*://*.instagram.com/api/graphql*'],
     types: ['xmlhttprequest'],
@@ -170,7 +203,20 @@ async function resolveAuth(tabId) {
     // Omit rather than send "0" — Instagram rejects a zero claim with HTTP 400.
     if (h['x-ig-www-claim']) headers['x-ig-www-claim'] = h['x-ig-www-claim'];
 
-    return { headers, queries: record.queries || {}, capturedAt: record.at || 0 };
+    // Reject stale tokens just like the working extension does — a scroll
+    // refreshes them. A fresh capture is keyed to this tab only.
+    let tokens = record?.gqlTokens || null;
+    if (tokens && (!Number.isFinite(tokens.at) || Date.now() - tokens.at > GQL_TOKEN_TTL_MS)) {
+      tokens = null;
+    }
+
+    return {
+      headers,
+      queries: record?.queries || {},
+      gqlVariables: record?.gqlVariables || {},
+      gqlTokens: tokens,
+      capturedAt: record?.at || 0,
+    };
   } catch (err) {
     return { error: { code: 'AUTH', message: 'Could not read Instagram auth: ' + (err?.message || err) } };
   }
@@ -201,6 +247,7 @@ async function authStatus(tabId) {
     appId: auth.headers['x-ig-app-id'],
     hasClaim: !!auth.headers['x-ig-www-claim'],
     capturedDocIds: auth.queries,
+    hasGqlTokens: !!auth.gqlTokens,
   };
 }
 
@@ -342,9 +389,17 @@ async function igRequest(tabId, req) {
 
   const origin = kind === 'web' ? IG_WEB_ORIGIN : IG_API_ORIGIN;
   const url = path.startsWith('http') ? path : origin + path;
+  const finalHeaders = { ...auth.headers, ...headers };
+  // Every POST body this extension builds is URL-encoded. Without an explicit
+  // content-type, fetch() labels it text/plain and Instagram can ignore it —
+  // e.g. the reels endpoint /api/v1/clips/user/ then returns zero items.
+  if (method !== 'GET' && method !== 'HEAD' && body &&
+      !Object.keys(finalHeaders).some(k => k.toLowerCase() === 'content-type')) {
+    finalHeaders['content-type'] = 'application/x-www-form-urlencoded';
+  }
   const res = await doFetch(url, {
     method,
-    headers: { ...auth.headers, ...headers },
+    headers: finalHeaders,
     body,
     raw,
   });
@@ -393,7 +448,7 @@ async function fetchMediaPage(username, cursor, provider, auth) {
     const spec  = cursor ? GQL_SPEC.next : GQL_SPEC.first;
     const docId = auth.queries?.[spec.name] || spec.id;
 
-    const variables = {
+    let variables = {
       data: {
         count: 12,
         include_reel_media_seen_timestamp: true,
@@ -407,28 +462,86 @@ async function fetchMediaPage(username, cursor, provider, auth) {
       __relay_internal__pv__PolarisReelsRecoDebugOverlayEnabledrelayprovider: false,
       ...(cursor ? { after: cursor, first: 12 } : {}),
     };
-
-    const res = await igFetchAuthed(auth, {
-      url: IG_GRAPHQL_URL,
-      method: 'POST',
-      headers: {
-        'content-type': 'application/x-www-form-urlencoded',
-        'x-fb-friendly-name': spec.name,
-        'x-root-field-name': GQL_FIELD,
-      },
-      body: new URLSearchParams({
-        fb_api_caller_class: 'RelayModern',
-        fb_api_req_friendly_name: spec.name,
-        server_timestamps: 'true',
-        doc_id: docId,
-        variables: JSON.stringify(variables),
-      }),
-    });
-
-    if (!res.success) {
-      throw new IgError(res.error.code, res.error.message, res.error.status, res.error.retryAfter);
+    // Prefer the page's exact captured variables shape, retargeted to this
+    // username/cursor. Falls back to the template above if none was captured.
+    const capturedVars = auth.gqlVariables?.[spec.name];
+    if (capturedVars) {
+      try {
+        const v = JSON.parse(capturedVars);
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          v.username = username;
+          if (cursor) { v.after = cursor; v.first = 12; }
+          variables = v;
+        }
+      } catch {}
     }
-    return parseMediaPayload(res.json, 'graphql', username);
+
+    const baseBody = {
+      fb_api_caller_class: 'RelayModern',
+      fb_api_req_friendly_name: spec.name,
+      server_timestamps: 'true',
+      doc_id: docId,
+      variables: JSON.stringify(variables),
+    };
+    const baseHeaders = {
+      'content-type': 'application/x-www-form-urlencoded',
+      'x-fb-friendly-name': spec.name,
+      'x-root-field-name': GQL_FIELD,
+    };
+
+    // Strategy chain, best first. The web endpoint with the page's own tokens
+    // is what the working extension uses; the bare i.instagram.com request is
+    // kept as a fallback for when the page hasn't emitted a GraphQL POST yet.
+    const strategies = [];
+    if (auth.gqlTokens) {
+      const t = auth.gqlTokens;
+      strategies.push({
+        name: 'web-captured',
+        url: IG_WEB_GRAPHQL_URL,
+        headers: { ...baseHeaders, 'x-fb-lsd': t.lsd },
+        body: {
+          __a: '1', __d: 'www', __comet_req: '7',
+          ...baseBody,
+          lsd: t.lsd, fb_dtsg: t.fbDtsg, jazoest: t.jazoest,
+        },
+      });
+    }
+    strategies.push({ name: 'i-api', url: IG_GRAPHQL_URL, headers: baseHeaders, body: baseBody });
+
+    let lastErr = null;
+    let emptyPage = null;
+    for (let i = 0; i < strategies.length; i++) {
+      const st = strategies[i];
+      const res = await igFetchAuthed(auth, {
+        url: st.url, method: 'POST',
+        headers: st.headers, body: new URLSearchParams(st.body),
+      });
+      if (!res.success) {
+        lastErr = new IgError(res.error.code, res.error.message, res.error.status, res.error.retryAfter);
+        log({ gqlStrategy: st.name, failed: res.error.code });
+        continue;
+      }
+      let page;
+      try {
+        page = parseMediaPayload(res.json, 'graphql', username);
+      } catch (err) {
+        lastErr = err;
+        log({ gqlStrategy: st.name, parseFailed: err.code });
+        continue;
+      }
+      // A valid-but-empty FIRST page usually means a rejected request, not an
+      // empty profile. Only try the next strategy while one remains; the final
+      // strategy's empty result is still returned as an empty page.
+      if (!cursor && page.items.length === 0 && i < strategies.length - 1) {
+        log({ gqlStrategy: st.name, emptyFirstPage: true, tryingNext: strategies[i + 1].name });
+        emptyPage = page;
+        continue;
+      }
+      log({ gqlStrategy: st.name, posts: page.items.length, hasNext: page.hasNext });
+      return page;
+    }
+    if (emptyPage) return emptyPage;
+    throw lastErr || new IgError('IG_SCHEMA_DELETED', 'Instagram returned no profile data — reload the profile and retry.');
   }
 
   // REST fallback: /api/v1/feed/user/<username>/username/?count=12
