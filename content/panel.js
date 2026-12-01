@@ -291,8 +291,15 @@ function _isInit() {
 
   /** Turn a service-worker error payload into a thrown Error carrying `.code`. */
   function igFail(err) {
-    const e = err instanceof Error ? err : new Error(String(err));
-    e.code = e.code || 'IG_UNKNOWN';
+    if (err instanceof Error) return err;
+    const p = err && typeof err === 'object' ? err : { message: String(err) };
+    // Never String() a payload object — that produces "[object Object]" and
+    // destroys the code/message the worker worked hard to report. Fallback
+    // routing (AUTH, IG_SCHEMA_DELETED, 429, …) depends on these fields.
+    const e = new Error(p.message || p.code || 'Instagram request failed');
+    e.code = p.code || 'IG_UNKNOWN';
+    if (p.status !== undefined) e.status = p.status;
+    if (p.retryAfter !== undefined) e.retryAfter = p.retryAfter;
     return e;
   }
 
@@ -304,14 +311,14 @@ function _isInit() {
   async function igRequest({ path, method = 'GET', params = null, headers = {}, kind = 'api' }) {
     const body = params ? new URLSearchParams(params).toString() : null;
     const resp = await swCall({ action: 'igRequest', path, method, body, headers, kind });
-    if (!resp.success) return igFail(resp.error);
+    if (!resp.success) throw igFail(resp.error);
     return resp.json;
   }
 
   /** One page of profile media, GraphQL-first with REST feed fallback. */
   async function profileMediaPage(username, next) {
     const resp = await swCall({ action: 'getProfileMediaPage', username, next: next || null });
-    if (!resp.success) return igFail(resp.error);
+    if (!resp.success) throw igFail(resp.error);
     return resp;
   }
 
@@ -1611,52 +1618,83 @@ function _isInit() {
     const max = opts.maxCount || 100;
     const posts = [];
     const seen = new Set();
-    // Pass 1: anchor based (most reliable — has /p/<code>)
-    const anchors = document.querySelectorAll(`a[href*="/p/"], a[href*="/reel/"]`);
+    const today = new Date().toISOString().slice(0, 10);
+
+    // Pull the best CDN url from an <img> or a background-image <div>.
+    // Instagram has used scontent*.fbcdn.net, *.cdninstagram.com, <img srcset>,
+    // data-src (lazy) and CSS background-image at different times — handle all.
+    const pickUrl = (el) => {
+      if (!el) return null;
+      const candidates = [];
+      if (el.tagName === 'IMG') {
+        candidates.push(el.currentSrc, el.src, el.getAttribute('data-src'), el.getAttribute('data-lazy-src'));
+        if (el.srcset) {
+          el.srcset.split(',').forEach(part => candidates.push(part.trim().split(/\s+/)[0]));
+        }
+      }
+      const style = el.getAttribute('style') || '';
+      const bg = style.match(/background-image\s*:\s*url\(["']?([^"')]+)["']?\)/i);
+      if (bg) candidates.push(bg[1]);
+      // Also scan descendants one level down (wrapper div → img).
+      if (el.querySelector) {
+        const child = el.querySelector('img');
+        if (child) {
+          candidates.push(child.currentSrc, child.src, child.getAttribute('data-src'));
+          if (child.srcset) child.srcset.split(',').forEach(p => candidates.push(p.trim().split(/\s+/)[0]));
+        }
+        const childStyle = child?.getAttribute('style') || '';
+        const childBg = childStyle.match(/background-image\s*:\s*url\(["']?([^"')]+)["']?\)/i);
+        if (childBg) candidates.push(childBg[1]);
+      }
+      for (let u of candidates) {
+        if (!u || typeof u !== 'string') continue;
+        u = u.replace(/\\u0026/g, '&').replace(/&amp;/g, '&').replace(/\\\//g, '/').trim();
+        if (!/^https?:\/\//.test(u)) continue;
+        if (!/(scontent|cdninstagram|fbcdn)/i.test(u)) continue;
+        if (/\/(s150x150|s100x100|p150x150|p100x100)\//.test(u)) continue;
+        if (/profile_pic|avatar/i.test(u)) continue;
+        return u.replace(/\/s640x640\//, '/s1080x1080/').replace(/\/p640x640\//, '/p1080x1080/');
+      }
+      return null;
+    };
+
+    const push = (code, url, permalink) => {
+      if (!url || seen.has(code) || posts.length >= max) return;
+      seen.add(code);
+      posts.push({
+        id: `dom_${code}`, type: 'photo', username,
+        timestamp: Math.floor(Date.now() / 1000) - posts.length * 3600, date: today,
+        permalink: permalink || `https://www.instagram.com/p/${code}/`,
+        medias: [{ url, filename: `${username}_${today}_${code}.jpg` }],
+        protected: false, protectedReason: null,
+      });
+    };
+
+    // Pass 1: post/reel anchors — keep the real shortcode for naming.
+    const anchors = document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"]');
     for (const a of anchors) {
       if (posts.length >= max) break;
       const href = a.getAttribute('href') || '';
-      const codeMatch = href.match(/\/p\/([^\/]+)\/?/) || href.match(/\/reel\/([^\/]+)\/?/);
-      const code = codeMatch ? codeMatch[1] : `dom_${posts.length}`;
+      const m = href.match(/\/(?:p|reel|tv)\/([^/?#]+)/);
+      const code = m ? m[1] : `dom_${posts.length}`;
       if (seen.has(code)) continue;
-      const img = a.querySelector('img[src*="scontent"], img[srcset]');
-      let url = img?.src || null;
-      if (img?.srcset) {
-        const parts = img.srcset.split(',').map(s=>s.trim().split(' ')[0]);
-        if (parts.length) url = parts[parts.length-1];
-      }
-      if (!url) continue;
-      if (url.includes('s150x150') || url.includes('s100x100') || url.includes('profile_pic')) continue;
-      url = url.replace(/\/s640x640\//, '/s1080x1080/').replace(/\/p640x640\//,'/p1080x1080/');
-      seen.add(code);
-      const dateStr = new Date().toISOString().slice(0,10);
-      posts.push({
-        id: `dom_${code}`, type: 'photo', username, timestamp: Math.floor(Date.now()/1000)-posts.length*3600, date: dateStr,
-        permalink: `https://www.instagram.com/p/${code}/`,
-        medias: [{ url, filename: `${username}_${dateStr}_${code}.jpg` }],
-        protected: false, protectedReason: null,
-      });
+      const url = pickUrl(a);
+      if (url) push(code, url, `https://www.instagram.com/${href.includes('/reel/') ? 'reel' : 'p'}/${code}/`);
     }
-    // Pass 2: if still 0 (Instagram changed markup), brute force all scontent imgs in <main>
+
+    // Pass 2: any media element in the grid, even without an anchor.
     if (!posts.length) {
-      const imgs = document.querySelectorAll('main img[src*="scontent"], article img[src*="scontent"]');
-      for (const img of imgs) {
+      const scope = document.querySelector('main') || document;
+      const mediaEls = scope.querySelectorAll(
+        'img[src], img[srcset], img[data-src], [style*="background-image"]'
+      );
+      for (const el of mediaEls) {
         if (posts.length >= max) break;
-        let url = img.src || (img.srcset ? img.srcset.split(',').pop().trim().split(' ')[0] : null);
-        if (!url || url.includes('s150x150') || url.includes('s100x100') || url.includes('profile_pic')) continue;
-        url = url.replace(/\/s640x640\//, '/s1080x1080/').replace(/\/p640x640\//,'/p1080x1080/');
-        if (seen.has(url)) continue;
-        seen.add(url);
-        const code = `domimg_${posts.length}`;
-        const dateStr = new Date().toISOString().slice(0,10);
-        posts.push({
-          id: code, type: 'photo', username, timestamp: Math.floor(Date.now()/1000)-posts.length*3600, date: dateStr,
-          permalink: `https://www.instagram.com/${username}/`,
-          medias: [{ url, filename: `${username}_${dateStr}_${code}.jpg` }],
-          protected: false, protectedReason: null,
-        });
+        const url = pickUrl(el);
+        if (url && !seen.has(url)) push(`domimg_${posts.length}`, url, `https://www.instagram.com/${username}/`);
       }
     }
+    console.info(`[InstaScrap] DOM grid fallback: ${posts.length} image posts from ${location.pathname}`);
     return posts;
   }
   function parseShorthand(s) {
@@ -2151,6 +2189,192 @@ function _isInit() {
   $('chk-zip').addEventListener('change', saveSettings);
   $('chk-skip').addEventListener('change', saveSettings);
   $('chk-sync').addEventListener('change', saveSettings);
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     PROFILE-PAGE "DOWNLOAD ALL" ENTRY
+     Mirrors the working extension: a shadow-DOM button injected inline right
+     after the profile's posts / followers / following stats row. One click
+     scans the profile and downloads everything, with status on the button.
+     ═══════════════════════════════════════════════════════════════════════════ */
+  function profileHandleFromUrl() {
+    try {
+      const seg = decodeURIComponent((location.pathname.split('/').filter(Boolean)[0] || '')).trim();
+      if (!seg || !/^[\w.]{1,30}$/.test(seg)) return null;
+      const reserved = new Set(['p', 'reel', 'reels', 'explore', 'stories', 'live', 'tv', 'direct',
+        'inbox', 'accounts', 'about', 'developer', 'directory', 'collections', 'guides', 'saved',
+        'challenge', 'embeds', 'media', 'share', 'reels_audio']);
+      return reserved.has(seg.toLowerCase()) ? null : seg;
+    } catch { return null; }
+  }
+
+  const inlineVisible = el => {
+    if (!(el instanceof HTMLElement)) return false;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
+  };
+  const inlineText = el => (el?.textContent || '').trim().replace(/\s+/g, ' ');
+  const INTERACTIVE = "a[href], button, [role='link'], [role='button']";
+
+  function isStatsRow(el, heading) {
+    if (!inlineVisible(el)) return false;
+    const cs = getComputedStyle(el);
+    if (!/^(flex|inline-flex)$/.test(cs.display) || !/^row/.test(cs.flexDirection)) return false;
+    const kids = Array.from(el.children).filter(inlineVisible);
+    if (kids.length !== 3 || !kids.every(k => /\p{N}/u.test(inlineText(k)))) return false;
+    const buttons = kids.filter(k => k.matches(INTERACTIVE) || k.querySelectorAll(INTERACTIVE).length > 0).length;
+    if (buttons < 2) return false;
+    // Strict form: the row must contain the username heading.
+    if (heading) return !!(el.compareDocumentPosition(heading) & 4);
+    return true;
+  }
+
+  function findStatsAnchor(handle) {
+    if (!handle) return null;
+    const headings = Array.from(new Set(Array.from(document.querySelectorAll(
+      'main header h1, main header h2, main header h3, main header [role="heading"], ' +
+      'header h1, header h2, header h3, header [role="heading"]'
+    )))).filter(el => inlineVisible(el) && inlineText(el).toLowerCase() === handle.toLowerCase());
+    if (headings.length === 1) {
+      const heading = headings[0];
+      const found = new Set();
+      let node = heading.parentElement;
+      for (let i = 0; node && node.tagName !== 'HEADER' && i < 6; i++) {
+        Array.from(node.children).filter(ch => isStatsRow(ch, heading)).forEach(ch => found.add(ch));
+        node = node.parentElement;
+      }
+      if (found.size === 1) return Array.from(found)[0];
+    }
+    // Relaxed fallback: any 3-number flex row inside the header.
+    const rows = Array.from(new Set(Array.from(document.querySelectorAll(
+      'main header *, header *'
+    )))).filter(el => isStatsRow(el, null));
+    return rows.length === 1 ? rows[0] : null;
+  }
+
+  async function downloadProfileAll(handle, setStatus) {
+    if (isFetching || isDownloading || bulkRunning) {
+      setStatus('Busy — use the panel', false);
+      return;
+    }
+    // Use the panel's current settings verbatim — this button is just a
+    // one-click shortcut for "set username → Fetch → Download". Forcing a
+    // different post limit / filter set here made it behave differently from
+    // the panel (and produced empty scans), so only the username is set.
+    try {
+      $('inp-username').value = handle;
+
+      setStatus('Scanning @' + handle + '…', true);
+      await onFetch();
+      if (!fetchedPosts.length) {
+        const why = inlineText($('footer-msg'));
+        setStatus(why ? (why.length > 44 ? why.slice(0, 42) + '…' : why) : 'No posts found', false);
+        return;
+      }
+      const total = fetchedPosts.reduce((n, p) => n + p.medias.filter(m => m.url).length, 0);
+      if (!total) { setStatus('No downloadable files', false); return; }
+      setStatus(`Downloading ${total} files…`, true);
+      // "Download All" ignores history — don't let the panel's skip toggle
+      // silently drop already-downloaded posts. Restore it afterwards.
+      const savedSkip = $('chk-skip').checked;
+      $('chk-skip').checked = false;
+      try { await onDownload(); }
+      finally { $('chk-skip').checked = savedSkip; }
+      const footer = inlineText($('footer-msg'));
+      let doneText = `Done — ${total} files`;
+      if (footer && /^saved/i.test(footer)) {
+        doneText = footer.replace(/^Saved /i, 'Done · ');
+        if (doneText.length > 44) doneText = doneText.slice(0, 42) + '…';
+      }
+      setStatus(doneText, false);
+    } catch (err) {
+      console.warn('[InstaScrap] profile Download All failed:', err);
+      setStatus('Failed — see panel', false);
+    }
+  }
+
+  function buildInlineHost(handle) {
+    const host = document.createElement('div');
+    host.setAttribute('data-instascrap-profile-entry', 'true');
+    host.style.cssText = 'display:block;width:100%;margin-top:8px;';
+    const sr = host.attachShadow({ mode: 'open' });
+
+    const st = document.createElement('style');
+    st.textContent = `
+      :host { display:block; width:100%; margin-top:8px;
+        font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; }
+      button { display:flex; align-items:center; justify-content:center; gap:8px;
+        width:100%; min-height:36px; padding:7px 16px;
+        border:1px solid #7c3aed; border-radius:8px;
+        background:#7c3aed; color:#fff; font-size:14px; font-weight:600;
+        cursor:pointer; transition:background .15s ease,opacity .15s ease; }
+      button:hover { background:#6d28d9; }
+      button:disabled { opacity:.72; cursor:default; }
+      svg { width:16px; height:16px; flex:none; }
+      svg.spin { animation:is-spin 1s linear infinite; }
+      @keyframes is-spin { to { transform:rotate(360deg); } }
+    `;
+    sr.appendChild(st);
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.setAttribute('aria-label', 'Download all posts from this profile');
+    btn.innerHTML =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
+      'stroke-linecap="round" stroke-linejoin="round">' +
+      '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>' +
+      '<path d="M7 10l5 5 5-5M12 15V3"/></svg><span>Download All</span>';
+    sr.appendChild(btn);
+
+    let inFlight = false;
+    const setStatus = (text, busy) => {
+      const span = btn.querySelector('span');
+      if (span) span.textContent = text;
+      btn.disabled = !!busy || inFlight;
+      btn.querySelector('svg')?.classList.toggle('spin', !!busy);
+    };
+    btn.addEventListener('click', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (inFlight) return;
+      inFlight = true;
+      try { await downloadProfileAll(handle, setStatus); }
+      finally {
+        inFlight = false;
+        btn.disabled = false;
+        btn.querySelector('svg')?.classList.remove('spin');
+      }
+    });
+    return host;
+  }
+
+  let inlineHandle = null;
+  let inlineHost = null;
+  let inlineMisses = 0;
+  function syncProfileInlineEntry() {
+    const handle = profileHandleFromUrl();
+    if (handle !== inlineHandle) {
+      if (inlineHost && inlineHost.isConnected) inlineHost.remove();
+      inlineHost = null;
+      inlineHandle = handle;
+    }
+    if (!handle) return;
+    if (inlineHost && inlineHost.isConnected) return; // already mounted on this page state
+    if (inlineHost && !inlineHost.isConnected) inlineHost = null; // header re-rendered
+    const anchor = findStatsAnchor(handle);
+    if (!anchor) {
+      // Instagram renders the header async — retry, but warn once if it never appears.
+      if (++inlineMisses === 8) {
+        console.warn('[InstaScrap] profile Download All: stats-row anchor not found for @' + handle);
+      }
+      return;
+    }
+    inlineMisses = 0;
+    inlineHost = buildInlineHost(handle);
+    anchor.insertAdjacentElement('afterend', inlineHost);
+  }
+  syncProfileInlineEntry();
+  setInterval(syncProfileInlineEntry, 800);
 
   // Initialize
   loadSettings().catch(() => {});

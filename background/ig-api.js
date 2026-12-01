@@ -177,14 +177,21 @@ async function resolveAuth(tabId) {
     await authChain;
     const key    = authKey(tabId);
     const record = (await chrome.storage.session.get(key))[key];
-    const store  = (await chrome.cookies.getAllCookieStores()).find(s => s.tabIds.includes(tabId));
 
-    if (!store) {
-      return { error: { code: 'AUTH', message: 'Could not read this tab’s cookie store. Reload the Instagram tab and try again.' } };
+    // Match the working extension: read csrftoken with the plain default-store
+    // lookup first. Only fall back to the tab's explicit cookie store when that
+    // yields nothing (e.g. the tab lives in a secondary/incognito store).
+    // Reading the wrong store's csrftoken produces a valid-looking header that
+    // Instagram rejects with 403.
+    let csrf = (await chrome.cookies.get({ url: IG_WEB_ORIGIN, name: 'csrftoken' }))?.value;
+    if (!csrf) {
+      const store = (await chrome.cookies.getAllCookieStores()).find(s => s.tabIds.includes(tabId));
+      if (store) {
+        csrf = (await chrome.cookies.get({
+          url: IG_WEB_ORIGIN, name: 'csrftoken', storeId: store.id,
+        }))?.value;
+      }
     }
-    const csrf = (await chrome.cookies.get({
-      url: IG_WEB_ORIGIN, name: 'csrftoken', storeId: store.id,
-    }))?.value;
 
     if (!csrf) {
       return { error: { code: 'AUTH', message: 'Not logged in to Instagram. Log in at instagram.com, reload the tab, then retry.' } };
@@ -255,29 +262,117 @@ async function authStatus(tabId) {
    3. TRANSPORT
    ═══════════════════════════════════════════════════════════════════════════ */
 
-async function doFetch(url, { method = 'GET', headers = {}, body = null, raw = false } = {}) {
-  const ctl   = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
+/**
+ * Run the fetch INSIDE the Instagram tab (MAIN world) so the request carries
+ * the page's real Origin / Referer / Sec-Fetch-* headers and cookies. Instagram
+ * increasingly returns 403 for requests whose Origin is chrome-extension://…,
+ * even with perfectly valid auth headers. This is how the original InstaScrap
+ * worked, and it mirrors how the working extension's page-side helpers run.
+ * Returns null when there is no usable tab (caller then falls back to SW fetch).
+ */
+function pageFetchProvider(tabId) {
+  if (tabId == null) return null;
+  return async (url, opts = {}) => {
+    const injected = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: 'MAIN',
+      func: async (args) => {
+        try {
+          // extract.js already harvested these into sessionStorage on this
+          // page. If webRequest capture missed them, use the page's own values.
+          const headers = { ...(args.headers || {}) };
+          try {
+            if (!headers['x-ig-www-claim']) {
+              const c = sessionStorage.getItem('__ig_www_claim');
+              if (c && c !== '0') headers['x-ig-www-claim'] = c;
+            }
+            if (!headers['x-ig-app-id']) {
+              const a = sessionStorage.getItem('__ig_app_id');
+              if (a) headers['x-ig-app-id'] = a;
+            }
+          } catch {}
+          const res = await fetch(args.url, {
+            method: args.method || 'GET',
+            headers,
+            credentials: 'include',
+            redirect: 'manual',
+            body: args.body || undefined,
+          });
+          const text = await res.text();
+          return {
+            ok: res.ok, status: res.status, redirected: res.redirected, type: res.type,
+            ct: res.headers.get('content-type') || '',
+            ra: res.headers.get('retry-after') || '',
+            text,
+          };
+        } catch (e) {
+          return { error: (e && e.message) ? e.message : String(e) };
+        }
+      },
+      // args must be JSON-serializable — URLSearchParams would arrive empty.
+      args: [{ url, method: opts.method, headers: opts.headers,
+               body: opts.body ? String(opts.body) : undefined }],
+    });
+    const r = injected && injected[0] && injected[0].result;
+    if (!r || r.error) throw new Error(r?.error || 'page-context fetch failed');
+    // Response-like shim so the rest of doFetch needs no changes.
+    return {
+      ok: r.ok, status: r.status, redirected: r.redirected, type: r.type,
+      headers: { get: name => {
+        const n = String(name).toLowerCase();
+        if (n === 'content-type') return r.ct || null;
+        if (n === 'retry-after') return r.ra || null;
+        return null;
+      } },
+      text: async () => r.text,
+    };
+  };
+}
+
+function withTimeout(promise, ms) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('request timed out')), ms); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+async function doFetch(url, { method = 'GET', headers = {}, body = null, raw = false, provider = null } = {}) {
+  const bodyStr = body ? (typeof body === 'string' ? body : body.toString()) : undefined;
+  const init    = { method, headers, body: bodyStr };
 
   let res;
+  let timedOut = false;
   try {
-    res = await fetch(url, {
-      method,
-      headers,
-      credentials: 'include',
-      redirect: 'manual',
-      signal: ctl.signal,
-      body: body ? (typeof body === 'string' ? body : body.toString()) : undefined,
-    });
+    if (provider) {
+      try {
+        res = await withTimeout(provider(url, init), REQUEST_TIMEOUT_MS);
+      } catch (err) {
+        log({ pageFetchFailed: err?.message || String(err), fallingBackTo: 'service-worker' });
+        res = null; // fall through to the plain service-worker fetch below
+      }
+    }
+    if (!res) {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, REQUEST_TIMEOUT_MS);
+      try {
+        res = await fetch(url, {
+          ...init,
+          credentials: 'include',
+          redirect: 'manual',
+          signal: ctl.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
   } catch (err) {
     return {
       success: false,
-      error: ctl.signal.aborted
+      error: timedOut
         ? { code: 'TIMEOUT', message: `Instagram did not respond within ${REQUEST_TIMEOUT_MS / 1000}s.` }
         : { code: 'NETWORK', message: 'Could not reach Instagram: ' + (err?.message || err) },
     };
-  } finally {
-    clearTimeout(timer);
   }
 
   const redirected = res.type === 'opaqueredirect' ||
@@ -347,11 +442,12 @@ async function doFetch(url, { method = 'GET', headers = {}, body = null, raw = f
 }
 
 /** Authenticated request against i.instagram.com. */
-async function igFetchAuthed(auth, opts) {
+async function igFetchAuthed(auth, opts, tabId) {
   const res = await doFetch(opts.url, {
     method: opts.method || 'GET',
     headers: { ...auth.headers, ...(opts.headers || {}) },
     body: opts.body || null,
+    provider: pageFetchProvider(tabId),
   });
   if (res.success) return res;
   return { success: false, error: { ...res.error, code: res.error.code } };
@@ -381,6 +477,7 @@ async function igRequest(tabId, req) {
       method,
       headers: { Accept: 'text/html,application/xhtml+xml', ...headers },
       body, raw: true,
+      provider: pageFetchProvider(tabId),
     });
   }
 
@@ -402,6 +499,7 @@ async function igRequest(tabId, req) {
     headers: finalHeaders,
     body,
     raw,
+    provider: pageFetchProvider(tabId),
   });
   return res;
 }
@@ -423,6 +521,19 @@ function parseMediaPayload(json, provider, username) {
   const cursor  = provider === 'graphql' ? conn?.page_info?.end_cursor   : json?.next_max_id;
 
   if (!Array.isArray(items) || typeof hasNext !== 'boolean') {
+    // Diagnostic: show exactly what Instagram sent back instead of failing
+    // blind. Never log tokens/cookies — only response shape and a short sample.
+    try {
+      const top = json && typeof json === 'object' ? Object.keys(json) : [];
+      const dataKeys = json?.data && typeof json.data === 'object' ? Object.keys(json.data) : [];
+      const connKeys = conn && typeof conn === 'object' ? Object.keys(conn) : [];
+      log({
+        parseShape: true, provider, top, dataKeys, connKeys,
+        status: json?.status, errors: Array.isArray(json?.errors)
+          ? json.errors.map(e => e?.message || e?.code || String(e)).slice(0, 3) : undefined,
+        sample: JSON.stringify(json).slice(0, 300),
+      });
+    } catch {}
     throw new IgError('IG_SCHEMA_DELETED', 'Instagram changed the response structure — InstaScrap needs updating.');
   }
   if (hasNext && !(typeof cursor === 'string' && cursor.trim())) {
@@ -443,7 +554,7 @@ function parseMediaPayload(json, provider, username) {
   return { items, hasNext, cursor: hasNext ? cursor : null };
 }
 
-async function fetchMediaPage(username, cursor, provider, auth) {
+async function fetchMediaPage(username, cursor, provider, auth, tabId) {
   if (provider === 'graphql') {
     const spec  = cursor ? GQL_SPEC.next : GQL_SPEC.first;
     const docId = auth.queries?.[spec.name] || spec.id;
@@ -515,7 +626,7 @@ async function fetchMediaPage(username, cursor, provider, auth) {
       const res = await igFetchAuthed(auth, {
         url: st.url, method: 'POST',
         headers: st.headers, body: new URLSearchParams(st.body),
-      });
+      }, tabId);
       if (!res.success) {
         lastErr = new IgError(res.error.code, res.error.message, res.error.status, res.error.retryAfter);
         log({ gqlStrategy: st.name, failed: res.error.code });
@@ -548,7 +659,7 @@ async function fetchMediaPage(username, cursor, provider, auth) {
   let url = `${IG_API_ORIGIN}/api/v1/feed/user/${encodeURIComponent(username)}/username/?count=12`;
   if (cursor) url += `&max_id=${encodeURIComponent(cursor)}`;
 
-  const res = await igFetchAuthed(auth, { url, method: 'GET', headers: {} });
+  const res = await igFetchAuthed(auth, { url, method: 'GET', headers: {} }, tabId);
   if (!res.success) {
     throw new IgError(res.error.code, res.error.message, res.error.status, res.error.retryAfter);
   }
@@ -600,7 +711,7 @@ async function profileMediaPage(tabId, req) {
   const cursor   = next?.cursor || null;
 
   try {
-    const page = await fetchMediaPage(username, cursor, provider, auth);
+    const page = await fetchMediaPage(username, cursor, provider, auth, tabId);
     if (page.cursor && cursor && page.cursor === cursor) {
       throw new IgError('CURSOR', 'Instagram repeated the same cursor — stopping to avoid an endless loop.');
     }
@@ -618,7 +729,7 @@ async function profileMediaPage(tabId, req) {
     if (!next && FALLBACK_CODES.includes(err.code)) {
       log({ graphqlFailed: err.code, fallingBackTo: 'feed' });
       try {
-        const page = await fetchMediaPage(username, null, 'feed', auth);
+        const page = await fetchMediaPage(username, null, 'feed', auth, tabId);
         log({ provider: 'feed', posts: page.items.length, hasNext: page.hasNext });
         return {
           success: true,
