@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "InstaScrap – Instagram Downloader",
   "short_name": "InstaScrap",
-  "version": "2.4.0",
-  "description": "Download Instagram reels, photos & carousels. Fix 2.4.0: all Instagram traffic now originates in the service worker against i.instagram.com with verbatim-captured auth headers — mirrors the working Bulk-Saver transport.",
+  "version": "2.5.0",
+  "description": "Download Instagram reels, photos & carousels. 2.5.0: resilient resumable downloads, bulk follower tools, clearer Instagram error diagnostics, refreshed panel UI and self-hosted fonts.",
   "permissions": [
     "downloads",
     "storage",
