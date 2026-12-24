@@ -13,10 +13,15 @@
   }
   function tryClaim() {
     try {
+      let claim = null;
       if (typeof window.require === 'function') {
-        const claim = window.require('PolarisWWWClaim').getWWWClaim();
-        if (claim) sessionStorage.setItem(K.WWW_CLAIM, claim);
+        try { claim = window.require('PolarisWWWClaim').getWWWClaim(); } catch {}
       }
+      // instagram.com also stores the live claim here (refreshed through
+      // x-ig-set-www-claim response headers), which is more reliable than the
+      // window.require module.
+      if (!claim) claim = sessionStorage.getItem('www-claim-v2');
+      if (claim && claim !== '0') sessionStorage.setItem(K.WWW_CLAIM, claim);
     } catch {}
   }
   function checkRequire() {

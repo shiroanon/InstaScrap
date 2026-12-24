@@ -423,7 +423,11 @@ function _isInit() {
     return igRequest({ path: '/api/v1/clips/user/', method: 'POST', params: b });
   }
   async function igFollowingsPage(userId, maxId, onCooldown) {
-    return apiGetRetry(`/api/v1/friendships/${userId}/following/?count=200${maxId ? `&max_id=${encodeURIComponent(maxId)}` : ''}`, onCooldown);
+    // The current web client calls www.instagram.com's own REST endpoint (not
+    // i.instagram.com) with search_surface=follow_list_page. The i.instagram.com
+    // variant answers 403 for the friendships list even with valid auth.
+    const q = `count=50&search_surface=follow_list_page${maxId ? `&max_id=${encodeURIComponent(maxId)}` : ''}`;
+    return apiGetRetry(`/api/v1/friendships/${userId}/following/?${q}`, onCooldown, 'web');
   }
 
   /* ═══════════════════════════════════════════════════════════════════════════
@@ -956,16 +960,16 @@ function _isInit() {
         setFooter(msg, 'err');
       } else if (err.code === 'PAGE_UNAVAILABLE' || err.code === 'REQUEST') {
         setFooter(msg, 'err');
-      } else if (/IG_REQUIRE_LOGIN|IG_AUTH_HTTP/i.test(msg)) {
-        setFooter(msg || 'Instagram refused the session — log out and back in, then reload the tab.', 'err');
+      } else if (/IG_REQUIRE_LOGIN|IG_AUTH_HTTP|IG_CHECKPOINT/i.test(msg)) {
+        setFooter(msg, 'err');
       } else if (/IG_SCHEMA_DELETED/i.test(msg)) {
         setFooter('Instagram changed its response structure for this profile. Try again shortly, or report the username.', 'err');
       } else if (/IG_HTML_WALL|NON_JSON/i.test(msg)) {
-        setFooter('Instagram returned an HTML page instead of data (login wall or rate limit). Log out and back in, or wait a few minutes.', 'err');
+        // Relay the service worker's reason — it now distinguishes a login wall
+        // from a rate limit instead of telling everyone to log out.
+        setFooter(msg.replace(/^IG_(HTML_WALL|NON_JSON):\s*/, ''), 'err');
       } else if (/IG_RATE_LIMITED|Rate limited|HTTP 429/i.test(msg)) {
-        setFooter(consec429 >= 2
-          ? 'Rate limited twice — the session is flagged. Close all instagram.com tabs, log out, log back in, then wait ~10 minutes.'
-          : 'Rate limited — wait 5-10 minutes, then try again.', 'warn');
+        setFooter(msg.replace(/^IG_RATE_LIMITED:\s*/, ''), 'warn');
       } else {
         setFooter(msg, 'err');
       }
@@ -993,13 +997,23 @@ function _isInit() {
     } else if (protectedPosts.length) {
       setFooter(`Note: ${protectedPosts.length} reels have no media_url (copyright/download off) — downloading ${files.length} files, ${protectedPosts.length} skipped.`, 'warn');
     }
-    
+
+    // Pick the destination folder while this click still counts as a user
+    // gesture. Falls back to the browser download path if unsupported.
     isDownloading = true;
     $('btn-download').disabled = true;
+    const dirPick = await chooseOutputDir();
+    if (dirPick.cancelled) {
+      isDownloading = false; $('btn-download').disabled = false;
+      setFooter('No folder selected — download cancelled.', 'warn');
+      return;
+    }
+    const outDir = dirPick.dir || null;
     $('dl-progress').classList.remove('hidden');
     stopFetch = false; abortCtl = new AbortController();
     
     let flatSaves = 0;
+    let dlResult = null;
     if (isZip) {
       try {
         const workerUrl = chrome.runtime.getURL('content/zip-worker.js');
@@ -1013,9 +1027,15 @@ function _isInit() {
               } else if (e.data.type === 'done') {
                 const zipPath = `InstaScrap/${username}/${e.data.zipFilename}`;
                 try {
-                  await swSaveBlob(e.data.blob, zipPath);
-                  setDlProg(`${e.data.zipFilename} saved to Downloads/${zipPath}`, e.data.total, e.data.total);
+                  if (outDir) {
+                    await writeBlobToDir(outDir, zipPath, e.data.blob);
+                    setDlProg(`${e.data.zipFilename} saved to ${outDir.name}/${zipPath}`, e.data.total, e.data.total);
+                  } else {
+                    await swSaveBlob(e.data.blob, zipPath);
+                    setDlProg(`${e.data.zipFilename} saved to Downloads/${zipPath}`, e.data.total, e.data.total);
+                  }
                 } catch (saveErr) {
+                  if (outDir) { reject(saveErr); return; }
                   console.warn('[InstaScrap] foldered ZIP save failed, saving flat instead:', saveErr);
                   try {
                     anchorSaveBlob(e.data.blob, e.data.zipFilename);
@@ -1037,7 +1057,7 @@ function _isInit() {
           });
           worker.terminate();
         } else {
-          const how = await zipFilesLocally(files, username);
+          const how = await zipFilesLocally(files, username, outDir);
           if (how === 'anchor') flatSaves++;
         }
       } catch (err) {
@@ -1048,26 +1068,42 @@ function _isInit() {
         return;
       }
     } else {
-      let done = 0;
       if (!stopFetch) {
-        const results = await pMap(files, async (f) => {
-          if (stopFetch) return 'skipped';
-          const idx = done++;
-          setDlProg(`Saving ${f.filename.split('/').pop()}`, idx, files.length);
-          const how = await dlFile(f.url, f.filename);
+        dlResult = await downloadFilesResumable(username, files, ({ file, how, ok, done: count, total }) => {
+          if (!ok) return;
           if (how === 'anchor') flatSaves++;
-          return how;
-        }, { concurrency: 3 });
-        const succeeded = results.filter(r => r.status === 'fulfilled' && r.value !== 'skipped').length;
-        setDlProg(`Saved ${succeeded} of ${files.length} files`, files.length, files.length);
+          setDlProg(`Saving ${file.filename.split('/').pop()}`, count, total);
+        }, 3, outDir);
+        const savedCount = files.length - dlResult.failed.length;
+        setDlProg(`Saved ${savedCount} of ${files.length} files`, savedCount, files.length);
       }
     }
 
     if (!stopFetch) {
-      await saveHistory(currentUser.username, posts.map(p => p.id));
-      dlHistory = await loadHistory(currentUser.username);
+      if (isZip) {
+        await saveHistory(username, posts.map(p => p.id));
+        dlHistory = await loadHistory(username);
+      } else if (dlResult) {
+        // Only mark posts whose every file is safely saved; a partial post
+        // stays out of history so its remaining files get retried, while the
+        // finished files are skipped via per-file progress.
+        const doneIds = completedPostIds(posts, folder, dlResult.doneSet);
+        if (doneIds.length) await saveHistory(username, doneIds);
+        dlHistory = await loadHistory(username);
+        if (!dlResult.failed.length && doneIds.length === posts.length) {
+          await clearFileProgress(username);
+        }
+      }
       showHistBar(); refreshDlBtn();
-      if (flatSaves) {
+      if (!isZip && dlResult && dlResult.failed.length) {
+        const savedCount = files.length - dlResult.failed.length;
+        const where = outDir ? ` to ${outDir.name}/${folder}/` : '';
+        setFooter(`Saved ${savedCount} of ${files.length} files${where} — ${dlResult.failed.length} failed. Press Download again to resume: finished files will be skipped.`, 'warn');
+      } else if (outDir) {
+        setFooter(isZip
+          ? `Archive saved to ${outDir.name}/InstaScrap/${username}/`
+          : `Saved ${files.length} files to ${outDir.name}/InstaScrap/${username}/`, 'ok');
+      } else if (flatSaves) {
         setFooter(isZip
           ? `Archive saved flat to Downloads/ — the foldered save failed.`
           : `Saved ${files.length} files, but ${flatSaves} landed flat in Downloads/ (foldered save failed).`, 'warn');
@@ -1080,7 +1116,7 @@ function _isInit() {
     isDownloading = false; $('btn-download').disabled = false;
   }
 
-  async function zipFilesLocally(files, username) {
+  async function zipFilesLocally(files, username, outDir = null) {
     const zip = new JSZip();
     let done = 0;
     const results = await pMap(files, async (f) => {
@@ -1105,6 +1141,11 @@ function _isInit() {
     const content = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
     const zipName = `${username}_instascrap.zip`;
     const zipPath = `InstaScrap/${username}/${zipName}`;
+    if (outDir) {
+      await writeBlobToDir(outDir, zipPath, content);
+      setDlProg(`${zipName} saved to ${outDir.name}/${zipPath}`, files.length, files.length);
+      return 'dir';
+    }
     try {
       await swSaveBlob(content, zipPath);
       setDlProg(`${zipName} saved to Downloads/${zipPath}`, files.length, files.length);
@@ -1120,7 +1161,7 @@ function _isInit() {
   async function onClearHist() {
     const u = $('inp-username').value.trim().replace(/^@/, '');
     if (!u) return;
-    await chrome.storage.local.remove(`hist_${u.toLowerCase()}`);
+    await chrome.storage.local.remove([`hist_${u.toLowerCase()}`, `histf_${u.toLowerCase()}`]);
     dlHistory = new Set();
     $('hist-bar').classList.add('hidden');
     $('btn-clear-hist').classList.add('hidden');
@@ -1162,12 +1203,19 @@ function _isInit() {
         $('fol-load-label').textContent = `Fetching page ${page + 1}…`;
         $('fol-load-count').textContent = `${followings.length} accounts`;
         const data = await igFollowingsPage(myId, cursor);
+        // A throttled/refused request can still arrive as HTTP 200 with
+        // { status: "fail", message: … } — never render that as an empty list.
+        if (data?.status === 'fail' || (!Array.isArray(data?.users) && (data?.message || data?.error_type))) {
+          throw new Error(data?.message || data?.error_type || 'Instagram rejected the following request.');
+        }
         const users = (data.users || []).map(u => ({
           pk: String(u.pk), username: u.username,
           fullName: u.full_name || '', profilePic: u.profile_pic_url || '',
         }));
         followings.push(...users);
-        cursor = data.next_max_id; hasMore = !!cursor; page++;
+        const next = data.next_max_id || null;
+        if (next && next === cursor) throw new Error('Instagram repeated the same cursor — stopping to avoid an endless loop.');
+        cursor = next; hasMore = !!cursor; page++;
       }
       chrome.storage.session.set({ is_followings: followings }).catch(() => {});
       renderFolList();
@@ -1249,9 +1297,10 @@ function _isInit() {
 
   async function bulkRun(exportLinksMode = false) {
     if (bulkRunning) return;
+    bulkRunning = true;
     const rows = [...$('fol-list').querySelectorAll('.fol-item:not(.fol-hidden) .fol-chk:checked')]
       .map(chk => ({ acc: followings[parseInt(chk.dataset.idx, 10)], row: chk.closest('.fol-item') }));
-    if (!rows.length) return;
+    if (!rows.length) { bulkRunning = false; return; }
     const opts = {
       wantReels:     $('fol-reels').checked,
       wantPhotos:    $('fol-photos').checked,
@@ -1259,7 +1308,16 @@ function _isInit() {
       maxCount:      Math.max(1, parseInt($('fol-max').value) || 50),
       silent: true,
     };
-    bulkRunning = true; bulkStop = false; abortCtl = new AbortController();
+    // Pick the output folder once for the whole run, before any await so the
+    // click's user gesture is still valid.
+    const dirPick = await chooseOutputDir();
+    if (dirPick.cancelled) {
+      bulkRunning = false;
+      setFooter('No folder selected — bulk run cancelled.', 'warn');
+      return;
+    }
+    const outDir = dirPick.dir || null;
+    bulkStop = false; abortCtl = new AbortController();
     $('btn-fol-run').disabled  = true;
     if ($('btn-fol-links')) $('btn-fol-links').disabled = true;
     $('btn-fol-load').disabled = true;
@@ -1302,9 +1360,11 @@ function _isInit() {
         }
         const isZip = $('chk-zip').checked;
         const folder = `InstaScrap/${acc.username}`;
-        const files  = newPosts.flatMap(p => p.medias.map(m => ({ url: m.url, filename: `${folder}/${m.filename}` })));
+        const files  = newPosts.flatMap(p => p.medias.filter(m => m.url).map(m => ({ url: m.url, filename: `${folder}/${m.filename}` })));
         setFooter(`[${state.done+1}/${total}] @${acc.username} — ${newPosts.length} new posts / ${files.length} files — downloading…`, 'ok');
         setDataLabel($('fol-run-label'), `@${acc.username} — ${files.length} files`);
+        let postIdsToSave = newPosts.map(p => p.id);
+        let clearResume = false;
 
         if (exportLinksMode) {
           const links = newPosts.map(p => p.permalink);
@@ -1313,7 +1373,8 @@ function _isInit() {
           const blob = new Blob([text], { type: 'text/plain' });
           const linksName = `${acc.username}_reels_links.txt`;
           try {
-            await swSaveBlob(blob, `InstaScrap/${acc.username}/${linksName}`);
+            if (outDir) await writeBlobToDir(outDir, `InstaScrap/${acc.username}/${linksName}`, blob);
+            else await swSaveBlob(blob, `InstaScrap/${acc.username}/${linksName}`);
           } catch (err) {
             console.warn('[InstaScrap] foldered links save failed, saving flat instead:', err);
             anchorSaveBlob(blob, linksName);
@@ -1345,35 +1406,51 @@ function _isInit() {
             const content = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
             const zipName = `${acc.username}_instascrap.zip`;
             const zipPath = `InstaScrap/${acc.username}/${zipName}`;
-            try {
-              await swSaveBlob(content, zipPath);
-            } catch (err) {
-              console.warn('[InstaScrap] foldered ZIP save failed, saving flat instead:', err);
-              anchorSaveBlob(content, zipName);
+            if (outDir) {
+              await writeBlobToDir(outDir, zipPath, content);
+            } else {
+              try {
+                await swSaveBlob(content, zipPath);
+              } catch (err) {
+                console.warn('[InstaScrap] foldered ZIP save failed, saving flat instead:', err);
+                anchorSaveBlob(content, zipName);
+              }
             }
             state.totalNew += files.length;
             setFolItemStatus(row, 'done', 'archive');
             updateLogRow(logRow, 'check', `ZIP ${files.length} files`);
-            setFooter(`[${state.done+1}/${total}] @${acc.username} — ZIP saved to Downloads/${zipPath}`, 'ok');
+            const zipWhere = outDir ? `${outDir.name}/${zipPath}` : `Downloads/${zipPath}`;
+            setFooter(`[${state.done+1}/${total}] @${acc.username} — ZIP saved to ${zipWhere}`, 'ok');
           }
         } else {
           updateLogRow(logRow, 'download', `0/${files.length} files…`);
-          let dlDone = 0, dlFlat = 0;
-          await pMap(files, async (f) => {
-            if (bulkStop) return;
-            const how = await dlFile(f.url, f.filename);
+          let dlFlat = 0;
+          const res = await downloadFilesResumable(acc.username, files, ({ file, how, ok, done: count, total: t }) => {
+            if (!ok) return;
             if (how === 'anchor') dlFlat++;
-            dlDone++;
-            updateLogRow(logRow, 'download', `${dlDone}/${files.length}`);
-            setDataLabel($('fol-run-label'), `@${acc.username} — ${dlDone}/${files.length} files`);
-            setFooter(`[${state.done+1}/${total}] @${acc.username} — ${dlDone}/${files.length} files`, 'ok');
-    }, { concurrency: 1 });
+            updateLogRow(logRow, 'download', `${count}/${t}`);
+            setDataLabel($('fol-run-label'), `@${acc.username} — ${count}/${t} files`);
+            setFooter(`[${state.done+1}/${total}] @${acc.username} — ${count}/${t} files`, 'ok');
+          }, 1, outDir);
+          const dlDone = files.length - res.failed.length;
+          postIdsToSave = completedPostIds(newPosts, folder, res.doneSet);
+          const filesNew = files.length - res.failed.length;
+          state.totalNew += filesNew;
+          if (res.skipped) updateLogRow(logRow, 'download', `resumed · ${res.skipped} already saved`);
           if (dlFlat) updateLogRow(logRow, 'download', `${dlDone}/${files.length} (${dlFlat} flat)`);
-          state.totalNew += files.length;
-          setFolItemStatus(row, 'done', 'download');
-          updateLogRow(logRow, 'check', `${files.length} files downloaded`);
+          if (res.failed.length || bulkStop) {
+            setFolItemStatus(row, 'err', 'alert');
+            updateLogRow(logRow, 'alert', `${dlDone}/${files.length} saved · ${res.failed.length} left — press Run again to resume`);
+            setFooter(`[${state.done+1}/${total}] @${acc.username} — ${dlDone}/${files.length} saved, will resume remaining ${res.failed.length} next run`, 'warn');
+          } else {
+            clearResume = true;
+            setFolItemStatus(row, 'done', 'download');
+            const where = outDir ? ` → ${outDir.name}/${folder}` : '';
+            updateLogRow(logRow, 'check', `${files.length} files saved${where}`);
+          }
         }
-        await saveHistory(acc.username, newPosts.map(p => p.id));
+        if (postIdsToSave.length) await saveHistory(acc.username, postIdsToSave);
+        if (clearResume && postIdsToSave.length === newPosts.length) await clearFileProgress(acc.username);
         state.consec429 = 0;
       } catch (err) {
         const is429 = err.code === 'IG_RATE_LIMITED' || /IG_RATE_LIMITED|Rate limited|HTTP 429/i.test(err.message || '');
@@ -1462,6 +1539,55 @@ function _isInit() {
     a.click();
     setTimeout(() => { document.body.removeChild(a); URL.revokeObjectURL(blobUrl); }, 500);
   }
+
+  /* ── Direct-to-folder output (File System Access API) ─────────────────────
+     Chrome's download manager struggles with many CDN files. When the browser
+     supports showDirectoryPicker, ask for one destination folder per run and
+     write fetched blobs straight into InstaScrap/<user>/ via
+     createWritable(), never touching chrome.downloads. */
+  const CACHE_BATCH = 3;
+
+  /** Must be called from the click handler (needs transient user activation). */
+  async function chooseOutputDir() {
+    if (typeof window.showDirectoryPicker !== 'function') return { supported: false, dir: null };
+    try {
+      const dir = await window.showDirectoryPicker({
+        id: 'instascrap-output', mode: 'readwrite', startIn: 'downloads',
+      });
+      return { supported: true, dir };
+    } catch (err) {
+      if (err && err.name === 'AbortError') return { supported: true, cancelled: true, dir: null };
+      console.warn('[InstaScrap] folder picker unavailable, falling back to browser download:', err);
+      return { supported: false, dir: null };
+    }
+  }
+
+  async function writeBlobToDir(rootDir, relPath, blob) {
+    const parts = String(relPath).split('/').filter(p => p && p !== '.' && p !== '..');
+    const name = parts.pop();
+    if (!name) throw new Error('invalid output filename');
+    let dir = rootDir;
+    for (const part of parts) dir = await dir.getDirectoryHandle(part, { create: true });
+    const fh = await dir.getFileHandle(name, { create: true });
+    const w = await fh.createWritable();
+    try {
+      await w.write(blob);
+      await w.close();
+    } catch (err) {
+      try { await w.abort(); } catch {}
+      throw err;
+    }
+  }
+
+  async function fileExistsInDir(rootDir, relPath) {
+    const parts = String(relPath).split('/').filter(p => p && p !== '.' && p !== '..');
+    const name = parts.pop();
+    if (!name) return false;
+    let dir = rootDir;
+    for (const part of parts) dir = await dir.getDirectoryHandle(part);
+    await dir.getFileHandle(name);
+    return true;
+  }
   function blobToDataURL(blob) {
     return new Promise((resolve, reject) => {
       try {
@@ -1525,6 +1651,116 @@ function _isInit() {
     const prev = await loadHistory(username);
     for (const id of ids) prev.add(id);
     await chrome.storage.local.set({ [key]: [...prev] });
+  }
+
+  /* ── Per-file progress for resumable downloads ────────────────────────────
+     A post is only added to post history once every one of its files is
+     saved. Until then each finished file is recorded here immediately, so an
+     interruption (rate limit, 403, stop, tab crash) resumes at the first
+     missing file instead of redownloading the whole account. Cleared once the
+     account's batch completes. */
+  const fileProgressChains = new Map();
+
+  async function loadFileProgress(username) {
+    const key  = `histf_${username.toLowerCase()}`;
+    const data = await chrome.storage.local.get(key);
+    return new Set(data[key] || []);
+  }
+
+  function markFileProgress(username, doneSet, filename) {
+    doneSet.add(filename);
+    const key = `histf_${username.toLowerCase()}`;
+    const snapshot = [...doneSet];
+    const prev = fileProgressChains.get(username) || Promise.resolve();
+    const next = prev.catch(() => {}).then(() => chrome.storage.local.set({ [key]: snapshot })).catch(() => {});
+    fileProgressChains.set(username, next);
+    return next;
+  }
+
+  async function clearFileProgress(username) {
+    const key = `histf_${username.toLowerCase()}`;
+    await (fileProgressChains.get(username) || Promise.resolve()).catch(() => {});
+    fileProgressChains.delete(username);
+    await chrome.storage.local.remove(key).catch(() => {});
+  }
+
+  /**
+   * Download `files` ({url, filename}) for `username`, skipping files already
+   * finished in an interrupted earlier run. Each success is persisted before
+   * moving on. Returns the complete set of finished filenames plus the ones
+   * still missing.
+   */
+  async function downloadFilesResumable(username, files, onEach, concurrency, outDir = null) {
+    const doneSet = await loadFileProgress(username);
+    if (outDir && doneSet.size) {
+      // Progress only counts if the file really exists in the folder picked
+      // for this run — a different destination re-downloads everything.
+      for (const rel of [...doneSet]) {
+        let exists = false;
+        try { exists = await fileExistsInDir(outDir, rel); } catch {}
+        if (!exists) doneSet.delete(rel);
+      }
+    }
+    const pending = files.filter(f => !doneSet.has(f.filename));
+    const skipped = files.length - pending.length;
+    if (skipped) {
+      console.info(`[InstaScrap] resuming @${username}: ${skipped} of ${files.length} files already saved`);
+    }
+    let finishedNow = 0;
+    if (outDir) {
+      // Fetch CACHE_BATCH reels into memory first, then write that batch
+      // straight to the chosen folder. Bypasses chrome.downloads entirely.
+      for (let i = 0; i < pending.length; i += CACHE_BATCH) {
+        if (stopFetch || bulkStop) break;
+        const batch = pending.slice(i, i + CACHE_BATCH);
+        const fetched = await Promise.all(batch.map(async f => {
+          if (stopFetch || bulkStop) return { f, stopped: true };
+          try { return { f, blob: await fetchMediaBlob(f.url) }; }
+          catch (err) { return { f, err }; }
+        }));
+        for (const item of fetched) {
+          if (stopFetch || bulkStop) break;
+          if (item.stopped) continue;
+          const { f } = item;
+          if (item.err) {
+            if (item.err.name !== 'AbortError') console.warn('[InstaScrap] media fetch failed:', f.filename, item.err);
+            onEach?.({ file: f, ok: false, err: item.err, done: skipped + finishedNow, total: files.length });
+            continue;
+          }
+          try {
+            await writeBlobToDir(outDir, f.filename, item.blob);
+            await markFileProgress(username, doneSet, f.filename);
+            finishedNow++;
+            onEach?.({ file: f, how: 'dir', ok: true, done: skipped + finishedNow, total: files.length });
+          } catch (err) {
+            onEach?.({ file: f, ok: false, err, done: skipped + finishedNow, total: files.length });
+          }
+        }
+      }
+    } else {
+      await pMap(pending, async (f) => {
+        try {
+          const how = await dlFile(f.url, f.filename);
+          await markFileProgress(username, doneSet, f.filename);
+          finishedNow++;
+          onEach?.({ file: f, how, ok: true, done: skipped + finishedNow, total: files.length });
+          return how;
+        } catch (err) {
+          onEach?.({ file: f, ok: false, err, done: skipped + finishedNow, total: files.length });
+          throw err;
+        }
+      }, { concurrency });
+    }
+    const failed = pending.filter(f => !doneSet.has(f.filename));
+    return { doneSet, skipped, failed };
+  }
+
+  /** Post IDs whose downloadable media are all in `doneSet` (empty = protected). */
+  function completedPostIds(posts, folder, doneSet) {
+    return posts.filter(p => {
+      const medias = p.medias.filter(m => m.url);
+      return medias.every(m => doneSet.has(`${folder}/${m.filename}`));
+    }).map(p => p.id);
   }
 
   /* ═══════════════════════════════════════════════════════════════════════════
@@ -1827,6 +2063,9 @@ function _isInit() {
           throw err;
         }
         if (code === 'IG_RATE_LIMITED') {
+          // A 403 asking us to wait is a soft block, not a 429: retrying in
+          // 10s makes it worse. Surface it and let the user wait it out.
+          if (err.status === 403) throw err;
           last429At = performance.now();
           consec429++;
           const retryAfter = err.retryAfter || [10000, 20000, 40000, 90000][attempt] || 90000;
@@ -2392,7 +2631,7 @@ function IS_CSS() { return `
    Warm graphite, one amber safelight accent, stencilled condensed labels,
    mono for every quantity. No gradients, no glass, no emoji.
    ═══════════════════════════════════════════════════════════════════════════ */
-@import url('https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap');
+${IS_FONTS_CSS}
 
 :host {
   --ink:        #16130F;

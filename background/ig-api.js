@@ -113,6 +113,11 @@ function installCapture() {
     for (const hdr of details.requestHeaders || []) {
       const n = hdr.name.toLowerCase();
       if ((n === 'x-ig-app-id' || n === 'x-ig-www-claim' || n === 'x-asbd-id') && hdr.value) {
+        // Instagram sends `x-ig-www-claim: 0` on requests made before the
+        // session claim exists (or on public pages). Replaying a literal "0"
+        // makes authenticated endpoints answer 403, so never store it — keep
+        // the last real hmac claim instead.
+        if (n === 'x-ig-www-claim' && hdr.value === '0') continue;
         h[n] = hdr.value;
       }
     }
@@ -156,7 +161,23 @@ function installCapture() {
     types: ['xmlhttprequest'],
   }, ['requestBody']);
 
+  // Instagram rotates the www-claim through this response header. Capture it
+  // so service-worker requests keep the same fresh claim the page uses.
+  const lastClaim = new Map();
+  chrome.webRequest.onHeadersReceived.addListener(details => {
+    if (details.tabId < 0 || !isIgUrl(details.initiator)) return;
+    for (const hdr of details.responseHeaders || []) {
+      if (hdr.name.toLowerCase() !== 'x-ig-set-www-claim') continue;
+      const claim = hdr.value;
+      if (!claim || claim === '0' || claim === lastClaim.get(details.tabId)) break;
+      lastClaim.set(details.tabId, claim);
+      writeAuth(details.tabId, { headers: { 'x-ig-www-claim': claim } });
+      break;
+    }
+  }, { urls: ['*://*.instagram.com/*'], types: ['xmlhttprequest'] }, ['responseHeaders', 'extraHeaders']);
+
   chrome.tabs.onRemoved.addListener(tabId => {
+    lastClaim.delete(tabId);
     authChain = authChain
       .then(() => chrome.storage.session.remove(authKey(tabId)))
       .catch(() => {});
@@ -208,7 +229,7 @@ async function resolveAuth(tabId) {
       'x-csrftoken':  csrf,
     };
     // Omit rather than send "0" — Instagram rejects a zero claim with HTTP 400.
-    if (h['x-ig-www-claim']) headers['x-ig-www-claim'] = h['x-ig-www-claim'];
+    if (h['x-ig-www-claim'] && h['x-ig-www-claim'] !== '0') headers['x-ig-www-claim'] = h['x-ig-www-claim'];
 
     // Reject stale tokens just like the working extension does — a scroll
     // refreshes them. A fresh capture is keyed to this tab only.
@@ -282,13 +303,39 @@ function pageFetchProvider(tabId) {
           // page. If webRequest capture missed them, use the page's own values.
           const headers = { ...(args.headers || {}) };
           try {
-            if (!headers['x-ig-www-claim']) {
-              const c = sessionStorage.getItem('__ig_www_claim');
-              if (c && c !== '0') headers['x-ig-www-claim'] = c;
+            // instagram.com keeps the live web claim under "www-claim-v2" and
+            // refreshes it via x-ig-set-www-claim response headers. Prefer it
+            // over an older webRequest capture.
+            const stored = sessionStorage.getItem('www-claim-v2') ||
+              sessionStorage.getItem('__ig_www_claim');
+            if (stored && stored !== '0') {
+              headers['x-ig-www-claim'] = stored;
+            } else if (headers['x-ig-www-claim'] === '0') {
+              delete headers['x-ig-www-claim'];
             }
             if (!headers['x-ig-app-id']) {
               const a = sessionStorage.getItem('__ig_app_id');
               if (a) headers['x-ig-app-id'] = a;
+            }
+          } catch {}
+          // Headers instagram.com's own web client sends on /api/v1 calls.
+          // The friendships list answers 403 without them (or on the
+          // i.instagram.com host).
+          try {
+            const target = new URL(args.url);
+            if (target.hostname === 'www.instagram.com' && target.pathname.startsWith('/api/')) {
+              const has = n => Object.keys(headers).some(k => k.toLowerCase() === n);
+              if (!has('accept')) headers['accept'] = '*/*';
+              if (!has('x-requested-with')) headers['x-requested-with'] = 'XMLHttpRequest';
+              if (!has('x-web-session-id')) {
+                let sid = sessionStorage.getItem('__is_web_session_id');
+                if (!sid) {
+                  sid = [0, 0, 0].map(() => Math.random().toString(36).slice(2, 8).padEnd(6, '0')).join(':');
+                  sessionStorage.setItem('__is_web_session_id', sid);
+                }
+                headers['x-web-session-id'] = sid;
+              }
+              if (!headers['x-ig-www-claim']) headers['x-ig-www-claim'] = '0';
             }
           } catch {}
           const res = await fetch(args.url, {
@@ -298,6 +345,10 @@ function pageFetchProvider(tabId) {
             redirect: 'manual',
             body: args.body || undefined,
           });
+          try {
+            const fresh = res.headers.get('x-ig-set-www-claim');
+            if (fresh) sessionStorage.setItem('www-claim-v2', fresh);
+          } catch {}
           const text = await res.text();
           return {
             ok: res.ok, status: res.status, redirected: res.redirected, type: res.type,
@@ -335,6 +386,19 @@ function withTimeout(promise, ms) {
     promise,
     new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('request timed out')), ms); }),
   ]).finally(() => clearTimeout(timer));
+}
+
+/** Human-readable reason from an Instagram error body (JSON or plain text). */
+function igErrorDetail(text) {
+  const raw = String(text || '').trim();
+  if (!raw || raw.startsWith('<')) return '';
+  try {
+    const j = JSON.parse(raw);
+    const candidate = [j?.message, j?.error_type, j?.errors?.[0]?.message, j?.feedback_message, j?.error]
+      .find(v => typeof v === 'string' && v.trim());
+    if (candidate) return candidate.trim().slice(0, 200);
+  } catch { /* not JSON — fall through */ }
+  return raw.slice(0, 200);
 }
 
 async function doFetch(url, { method = 'GET', headers = {}, body = null, raw = false, provider = null } = {}) {
@@ -392,11 +456,60 @@ async function doFetch(url, { method = 'GET', headers = {}, body = null, raw = f
     };
   }
   if (res.status === 401 || res.status === 403) {
+    // Instagram puts the real reason in the body: "Please wait a few
+    // minutes…", "checkpoint_required", "login_required", or an HTML login
+    // wall. Without reading it every 403 looked like an expired session, which
+    // sent people to log out when all they needed was to wait. Surface it.
+    let text = '';
+    try { text = await res.text(); } catch { /* body may be empty */ }
+    const detail = igErrorDetail(text);
+    const d = detail.toLowerCase();
+    log({ authFailure: true, status: res.status, detail: detail || '(no body)' });
+
+    const isHtml = /^\s*</.test(text) ||
+      (res.headers.get('content-type') || '').toLowerCase().includes('text/html');
+
+    if (/checkpoint|challenge|verify|confirm|unusual activity|suspicious/.test(d)) {
+      return {
+        success: false,
+        error: {
+          code: 'IG_CHECKPOINT', status: res.status,
+          message: `Instagram wants this account verified (HTTP ${res.status})${detail ? `: “${detail}”` : ''}. Open instagram.com, complete the on-screen check, then reload this tab.`,
+        },
+      };
+    }
+    if (/wait a few minutes|rate.?limit|too many|spam|try again later|temporarily/.test(d)) {
+      return {
+        success: false,
+        error: {
+          code: 'IG_RATE_LIMITED', status: res.status,
+          message: `Instagram is rate-limiting this session (HTTP ${res.status})${detail ? `: “${detail}”` : ''}. Wait 10–60 minutes — logging out will not help.`,
+        },
+      };
+    }
+    if (/(^|[^a-z])(login_required|user_has_logged_out|not logged in|invalid user)([^a-z]|$)/.test(d)) {
+      return {
+        success: false,
+        error: {
+          code: 'IG_REQUIRE_LOGIN', status: res.status,
+          message: `Instagram says this session is logged out (HTTP ${res.status})${detail ? `: “${detail}”` : ''}. Log out of instagram.com, log back in, then reload the tab.`,
+        },
+      };
+    }
+    if (isHtml) {
+      return {
+        success: false,
+        error: {
+          code: 'IG_HTML_WALL', status: res.status,
+          message: `Instagram answered with an HTML page (HTTP ${res.status}) — a login wall or rate limit, not necessarily a dead session. Reload instagram.com in this tab and retry, or wait a few minutes.`,
+        },
+      };
+    }
     return {
       success: false,
       error: {
         code: 'IG_AUTH_HTTP', status: res.status,
-        message: `Instagram returned ${res.status} and refused the session. Log out of instagram.com, log back in, then reload the tab.`,
+        message: `Instagram returned ${res.status} and refused the session${detail ? `: “${detail}”` : ''}. Log out of instagram.com, log back in, then reload the tab.`,
       },
     };
   }

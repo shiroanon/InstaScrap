@@ -32,7 +32,7 @@
     },
     {
       "matches": ["*://*.instagram.com/*"],
-      "js": ["lib/jszip.min.js", "content/panel.js"],
+      "js": ["lib/jszip.min.js", "content/fonts.js", "content/panel.js"],
       "run_at": "document_idle"
     }
   ],
